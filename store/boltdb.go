@@ -150,7 +150,7 @@ func (store *BoltDBStore) ReplaceMappings(mappings []*types.DNSMapping, provider
 					ContainerID: containerID,
 				}
 				if types.HasDNSMapping(mappings, mapping) {
-					break
+					continue
 				}
 				missingItems = append(missingItems, &types.DNSMapping{
 					Name:        dnsContainerList.Name,

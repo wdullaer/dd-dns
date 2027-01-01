@@ -1,6 +1,8 @@
 package store
 
 import (
+	"net"
+
 	memdb "github.com/hashicorp/go-memdb"
 	"github.com/wdullaer/dd-dns/dns"
 	"github.com/wdullaer/dd-dns/stringslice"
@@ -9,6 +11,13 @@ import (
 )
 
 const tableName = "dns-mapping"
+
+type memoryRecord struct {
+	Name          string
+	IP            string
+	RawIP         net.IP
+	ContainerList []string
+}
 
 // MemoryStore implements the Store interface using an ephemeral in memory database
 type MemoryStore struct {
@@ -31,7 +40,7 @@ func NewMemoryStore(logger *zap.SugaredLogger) (*MemoryStore, error) {
 					"containerid": &memdb.IndexSchema{
 						Name:    "containerid",
 						Unique:  true,
-						Indexer: &memdb.StringSliceFieldIndex{Field: "ContainerID"},
+						Indexer: &memdb.StringSliceFieldIndex{Field: "ContainerList"},
 					},
 				},
 			},
@@ -65,9 +74,10 @@ func (store *MemoryStore) InsertMapping(mapping *types.DNSMapping, cb func(*type
 		if err = cb(mapping); err != nil {
 			return err
 		}
-		err = txn.Insert(tableName, &types.DNSContainerList{
+		err = txn.Insert(tableName, &memoryRecord{
 			Name:          mapping.Name,
-			IP:            mapping.IP,
+			IP:            mapping.IP.String(),
+			RawIP:         mapping.IP,
 			ContainerList: []string{mapping.ContainerID},
 		})
 		if err != nil {
@@ -77,14 +87,19 @@ func (store *MemoryStore) InsertMapping(mapping *types.DNSMapping, cb func(*type
 		return nil
 	}
 
-	record := rawRecord.(*types.DNSContainerList)
+	record := rawRecord.(*memoryRecord)
 
 	if !stringslice.Contains(record.ContainerList, mapping.ContainerID) {
 		if err = txn.Delete(tableName, record); err != nil {
 			return err
 		}
-		record.ContainerList = append(record.ContainerList, mapping.ContainerID)
-		if err = txn.Insert(tableName, record); err != nil {
+		updated := &memoryRecord{
+			Name:          record.Name,
+			IP:            record.IP,
+			RawIP:         record.RawIP,
+			ContainerList: append(append([]string(nil), record.ContainerList...), mapping.ContainerID),
+		}
+		if err = txn.Insert(tableName, updated); err != nil {
 			return err
 		}
 	}
@@ -113,15 +128,21 @@ func (store *MemoryStore) RemoveMapping(mapping *types.DNSMapping, cb func(*type
 		return err
 	}
 
-	record := rawRecord.(*types.DNSContainerList)
-	record.ContainerList = stringslice.RemoveFirst(record.ContainerList, mapping.ContainerID)
+	record := rawRecord.(*memoryRecord)
+	remaining := stringslice.RemoveFirst(append([]string(nil), record.ContainerList...), mapping.ContainerID)
 
-	if len(record.ContainerList) == 0 {
+	if len(remaining) == 0 {
 		if err = cb(mapping); err != nil {
 			return err
 		}
 	} else {
-		if err = txn.Insert(tableName, record); err != nil {
+		updated := &memoryRecord{
+			Name:          record.Name,
+			IP:            record.IP,
+			RawIP:         record.RawIP,
+			ContainerList: remaining,
+		}
+		if err = txn.Insert(tableName, updated); err != nil {
 			return err
 		}
 	}
@@ -137,28 +158,24 @@ func (store *MemoryStore) ReplaceMappings(mappings []*types.DNSMapping, provider
 	txn := store.db.Txn(false)
 	defer txn.Abort()
 
-	iterator, err := txn.Get(tableName, "containerid")
+	iterator, err := txn.Get(tableName, "id")
 	if err != nil {
 		return err
 	}
 
 	missingItems := []*types.DNSMapping{}
 	for item := iterator.Next(); item != nil; item = iterator.Next() {
-		dnsContainerList := item.(*types.DNSContainerList)
-		for _, containerID := range dnsContainerList.ContainerList {
+		record := item.(*memoryRecord)
+		for _, containerID := range record.ContainerList {
 			mapping := &types.DNSMapping{
-				Name:        dnsContainerList.Name,
-				IP:          dnsContainerList.IP,
+				Name:        record.Name,
+				IP:          record.RawIP,
 				ContainerID: containerID,
 			}
 			if types.HasDNSMapping(mappings, mapping) {
-				break
+				continue
 			}
-			missingItems = append(missingItems, &types.DNSMapping{
-				Name:        dnsContainerList.Name,
-				IP:          dnsContainerList.IP,
-				ContainerID: containerID,
-			})
+			missingItems = append(missingItems, mapping)
 		}
 	}
 
